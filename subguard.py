@@ -4,7 +4,8 @@
 Bazarr's score barely weighs which release a subtitle was made for, and its sync applies a single
 offset, so subtitles made for another cut (HDTV/web vs Blu-ray, extended vs theatrical) get through
 out of sync. subguard compares each subtitle with the speech in the audio and keeps it, shifts it,
-re-aligns it per segment, or blacklists it in Bazarr so Bazarr fetches the next candidate.
+re-aligns it per segment, stretches it (wrong frame rate), takes the video's own text track, or
+blacklists it in Bazarr so Bazarr fetches the next candidate.
 
 Usage:
   subguard.py enqueue <video> <subtitle>   queue a subtitle (called by hook.sh from Bazarr)
@@ -34,7 +35,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # Bazarr ships srt and ffsubsync in its own libs folder. Use it when the modules aren't installed.
@@ -72,6 +73,9 @@ SR = 100                            # VAD frames per second
 WIN, STEP, MAXLAG = 300, 150, 90    # seconds: window length, window step, largest offset searched
 CONF = 3.0                          # window confidence needed to count
 MIN_CONF_FRAC = 0.5                 # below this share of confident windows: can't judge
+FPS_RATIOS = (25 / 23.976, 23.976 / 25, 25 / 24, 24 / 25, 24 / 23.976, 23.976 / 24)
+MAX_STRETCH = 0.08                  # largest speed difference a stretch may correct (8%)
+STRETCH_CONF_FRAC = 0.6             # a stretched fix needs this share of confident windows
 VIDEO_EXT = (".mkv", ".mp4", ".avi", ".m4v", ".mov", ".ts", ".webm", ".wmv")
 MAX_TEXT_LOG = 10 * 1024 * 1024     # trim the log and worker output beyond this size
 
@@ -320,6 +324,175 @@ def shifted(subs, sec):
     return [srt.Subtitle(s.index, s.start + d, s.end + d, s.content) for s in subs]
 
 
+def scaled(subs, ratio):
+    """Stretch every cue time by ratio (around 0:00)."""
+    td = datetime.timedelta
+    return [srt.Subtitle(s.index, td(seconds=s.start.total_seconds() * ratio),
+                         td(seconds=s.end.total_seconds() * ratio), s.content) for s in subs]
+
+
+def drift_ratio(w):
+    """Speed ratio from the windows' lags (robust Theil-Sen slope), or None. The lag of a subtitle made for
+    a faster or slower copy grows steadily: speech time = ratio * subtitle time + offset."""
+    c = confident(w)
+    if len(c) < 4:
+        return None
+    t = [x[0] * 60 + WIN / 2 for x in c]
+    slopes = [(c[j][1] - c[i][1]) / (t[j] - t[i])
+              for i in range(len(c)) for j in range(i + 1, len(c)) if t[j] - t[i] >= WIN]
+    return 1 + float(np.median(slopes)) if slopes else None
+
+
+def fit_offsets(audio, subs):
+    """Shift or align a subtitle whose speed is right. -> (kind, new cues) or (None, None)."""
+    w = windows(audio, subs)
+    kind, off = verdict(w)
+    if kind == "ok":
+        return "ok", subs
+    if kind == "shift":
+        new = shifted(subs, off)
+        if in_sync(audio, new):
+            return "shift", new
+    if kind in ("shift", "stepped"):
+        al = piecewise(audio, subs, w)
+        if al is not None and in_sync(audio, al):
+            return "align", al
+    return None, None
+
+
+def restretch(audio, subs, w):
+    """Fix a subtitle made for a copy that runs at another speed: PAL (25 fps) vs film (23.976/24 fps), or a
+    broadcast that was sped up. Tries the speed fitted from the windows, then the usual frame-rate ratios;
+    each is refined once from the stretched result, then shifted or aligned per segment and must come out
+    in sync. -> (ratio, kind, new cues) or None."""
+    tried, cands, found = [], [], []
+    r = drift_ratio(w)
+    if r is not None and 0.0005 < abs(r - 1) <= MAX_STRETCH:
+        cands.append(r)
+    cands += FPS_RATIOS
+    for r in cands:
+        for _ in range(3):                  # refine the ratio from the stretched result's own drift
+            if any(abs(r - x) < 0.00005 for x in tried) or abs(r - 1) > MAX_STRETCH:
+                break
+            tried.append(r)
+            s2 = scaled(subs, r)
+            kind, new = fit_offsets(audio, s2)
+            if new is not None:
+                if plausible(audio, s2, new):
+                    found.append((closeness(audio, new), r, kind, new))
+                break
+            r2 = drift_ratio(windows(audio, s2))
+            if r2 is None or abs(r2 - 1) < 0.00005:
+                break
+            r *= r2
+    if not found:
+        return None
+    _, r, kind, new = max(found, key=lambda x: x[0])
+    return r, kind, new
+
+
+def segments(old, new):
+    """Number of runs of cues that were moved by the same amount."""
+    d = [n.start.total_seconds() - o.start.total_seconds() for o, n in zip(old, new)]
+    return 1 + sum(1 for i in range(1, len(d)) if abs(d[i] - d[i - 1]) > 0.05)
+
+
+def plausible(audio, before, after):
+    """Guard against a stretch that only fits by chopping a wrong subtitle into many pieces (sitcoms with
+    laugh tracks are the risk): keep most windows confident, and allow one cut per 6 minutes at most."""
+    w = windows(audio, after)
+    if not w or len([x for x in w if x[2] >= CONF]) < STRETCH_CONF_FRAC * len(w):
+        return False
+    return segments(before, after) <= max(4, len(audio) / SR / 60 / 6)
+
+
+def closeness(audio, subs):
+    """How well cues sit on speech: share of confident windows in sync, then smaller lags win."""
+    c = confident(windows(audio, subs))
+    if not c:
+        return (0.0, 0.0)
+    return (sum(1 for x in c if abs(x[1]) <= TOL) / len(c), -float(np.mean([abs(x[1]) for x in c])))
+
+
+def repair(audio, subs, w=None):
+    """Every fix subguard knows, cheapest first. -> (kind, new cues, detail) or (None, None, "")."""
+    kind, new = fit_offsets(audio, subs)
+    if new is not None:
+        return kind, new, ""
+    st = restretch(audio, subs, windows(audio, subs) if w is None else w)
+    if st is not None:
+        return "stretch", st[2], f"x{st[0]:.5f}" + ("" if st[1] == "ok" else f" + {st[1]}")
+    return None, None, ""
+
+
+TEXT_SUB_CODECS = ("subrip", "ass", "ssa", "mov_text", "webvtt", "text")
+
+
+def lang3(code):
+    """ISO 639-1 or -2 code -> set of the codes a container may use for it."""
+    code = (code or "").lower()
+    out = {code}
+    try:
+        from babelfish import Language     # shipped with Bazarr
+        lang = Language.fromietf(code) if len(code) == 2 else Language.fromalpha3b(code)
+        out |= {lang.alpha3, lang.alpha3b}
+        try:
+            out.add(lang.alpha2)
+        except Exception:
+            pass
+    except Exception:
+        out |= {"en": {"eng"}, "eng": {"en"}}.get(code, set())
+    return out
+
+
+def embedded_tracks(video, lang):
+    """Text subtitle tracks in the video for this language (not forced): [(stream index, title)]."""
+    import subprocess
+    probe = os.path.join(CFG["FFMPEG_PATH"], "ffprobe")
+    try:
+        out = subprocess.run([probe if os.path.exists(probe) else "ffprobe", "-v", "error", "-select_streams", "s",
+                              "-show_entries", "stream=index,codec_name:stream_tags=language,title:stream_disposition=forced",
+                              "-of", "json", video], capture_output=True, text=True, timeout=300).stdout
+        streams = json.loads(out).get("streams", [])
+    except Exception:
+        return []
+    want = lang3(lang)
+    res = []
+    for s in streams:
+        tags, title = s.get("tags", {}), (s.get("tags", {}).get("title") or "")
+        if (s.get("codec_name") in TEXT_SUB_CODECS and (tags.get("language") or "").lower() in want
+                and not s.get("disposition", {}).get("forced") and not re.search(r"forced|signs", title, re.I)):
+            res.append((s["index"], title))
+    return res
+
+
+def extract_track(video, index, dest):
+    import subprocess
+    ff = os.path.join(CFG["FFMPEG_PATH"], "ffmpeg")
+    r = subprocess.run([ff if os.path.exists(ff) else "ffmpeg", "-v", "error", "-y", "-i", video, "-map", f"0:{index}",
+                        "-f", "srt", dest], capture_output=True, timeout=900)
+    return r.returncode == 0 and os.path.exists(dest)
+
+
+def from_embedded(video, lang, audio):
+    """An in-sync copy of an embedded text track in this language: (cues, detail) or (None, "")."""
+    for index, title in embedded_tracks(video, lang):
+        tmp = f"{HOME}/embedded-{os.getpid()}.srt"
+        try:
+            if not extract_track(video, index, tmp):
+                continue
+            subs = read_subs(tmp)
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        if len(subs) < CFG["MIN_CUES"]:
+            continue
+        kind, new, how = repair(audio, subs)
+        if new is not None:
+            return new, f"track {index}" + ("" if kind == "ok" else f", {kind}{(' ' + how) if how else ''}")
+    return None, ""
+
+
 # ---------------------------------------------------------------- Bazarr
 def api_key():
     if CFG["BAZARR_API_KEY"]:
@@ -446,9 +619,23 @@ def process(video, sub, source, c):
         write_subs(sub, al)
         clear_attention(sub)
         return done("fixed-align", f"{source}: aligned per segment")
+    st = restretch(audio, subs, w)
+    if st is not None:
+        r, how, new = st
+        write_subs(sub, new)
+        clear_attention(sub)
+        return done("fixed-stretch", f"{source}: stretched x{r:.5f}" + {"ok": "", "shift": " and moved",
+                                                                         "align": " and aligned per segment"}[how])
+
+    # A text track inside the video is cut for this very video: use it when it is (or can be made) in sync.
+    lang = lang_of(sub, video)
+    new, how = from_embedded(video, lang, audio)
+    if new is not None:
+        write_subs(sub, new)
+        clear_attention(sub)
+        return done("fixed-embedded", f"{source}: replaced with the video's own subtitle track ({how})")
 
     # Out of sync in a way that can't be repaired: try another subtitle, remembering the best one seen.
-    lang = lang_of(sub, video)
     q = quality(w)
     row = c.execute("select n, best_q, best_path from attempts where video=? and lang=?", (video, lang)).fetchone()
     n, best_q, best_path = row if row else (0, -1.0, None)
@@ -598,6 +785,11 @@ def print_check(video, sub):
     for m, lag, cf in w:
         flag = "" if cf >= CONF else "   (low confidence, ignored)"
         print(f"{m:9.1f} min   {lag:+8.2f} s   {cf:8.1f}{flag}")
+    if kind in ("shift", "stepped"):
+        fix, _ = fit_offsets(audio, subs)
+        st = None if fix else restretch(audio, subs, w)
+        print("fix: " + (fix or (f"stretch x{st[0]:.5f}" + (f" + {st[1]}" if st[1] != "ok" else "") if st
+                                  else "none (would be replaced)")))
 
 
 def main(argv):

@@ -1,6 +1,8 @@
 """Tests on synthetic speech tracks: no video, ffmpeg or Bazarr needed (just numpy and srt)."""
 import datetime
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -78,6 +80,38 @@ class Analysis(unittest.TestCase):
         self.assertNotEqual(kind, "ok")
         self.assertLess(sg.quality(w), 0.85)
 
+    def test_pal_drift_is_stretched(self):
+        # subtitle timed for a 25 fps copy, video is 23.976 fps, plus a 1.5 s offset
+        r = 25 / 23.976
+        subs = subs_from(self.cues, lambda t: t - (t - 1.5) / r)
+        w = sg.windows(self.audio, subs)
+        self.assertIsNone(sg.fit_offsets(self.audio, subs)[1])
+        res = sg.restretch(self.audio, subs, w)
+        self.assertIsNotNone(res)
+        self.assertAlmostEqual(res[0], r, delta=0.001)
+        self.assertTrue(sg.in_sync(self.audio, res[2]))
+
+    def test_broadcast_speedup_with_cut_is_stretched(self):
+        # a rerun sped up by 2.7% (not a frame-rate ratio) with an ad-break cut of 6 s at minute 30
+        r = 1.027
+        subs = subs_from(self.cues, lambda t: t - t / r + (6.0 if t > 1800 else 0.0))
+        w = sg.windows(self.audio, subs)
+        res = sg.restretch(self.audio, subs, w)
+        self.assertIsNotNone(res)
+        self.assertAlmostEqual(res[0], r, delta=0.001)
+        self.assertTrue(sg.in_sync(self.audio, res[2]))
+
+    def test_wrong_subtitle_is_not_stretched(self):
+        _, other = make_track(seed=7)
+        subs = subs_from(other)
+        self.assertIsNone(sg.restretch(self.audio, subs, sg.windows(self.audio, subs)))
+
+    def test_chopped_fit_is_not_plausible(self):
+        subs = subs_from(self.cues)
+        chopped = subs_from(self.cues, lambda t: 2.0 * (int(t // 120) % 2))   # a new offset every 2 minutes
+        self.assertTrue(sg.plausible(self.audio, subs, subs))
+        self.assertFalse(sg.plausible(self.audio, chopped, subs))
+
     def test_wrong_subtitle_is_not_ok(self):
         _, other = make_track(seed=7)
         self.assertNotEqual(sg.verdict(sg.windows(self.audio, subs_from(other)))[0], "ok")
@@ -88,7 +122,33 @@ class Analysis(unittest.TestCase):
         self.assertEqual(sg.verdict(w), ("ok", 0.0))
 
 
+@unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "needs ffmpeg")
+class Embedded(unittest.TestCase):
+    def test_find_and_extract_text_track(self):
+        with tempfile.TemporaryDirectory() as d:
+            sg.configure(env={"SUBGUARD_HOME": d})
+            srt_in, mkv = os.path.join(d, "in.srt"), os.path.join(d, "v.mkv")
+            with open(srt_in, "w") as f:
+                f.write(srt.compose(subs_from([(i * 3.0 + 1, i * 3.0 + 2.5) for i in range(15)])))
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-t", "50", "-i", "anullsrc=r=8000:cl=mono",
+                            "-i", srt_in, "-i", srt_in, "-map", "0", "-map", "1", "-map", "2", "-c:a", "pcm_s16le",
+                            "-c:s", "srt", "-metadata:s:s:0", "language=eng", "-metadata:s:s:1", "language=eng",
+                            "-metadata:s:s:1", "title=Forced", "-t", "50", mkv], check=True, timeout=60)
+            tracks = sg.embedded_tracks(mkv, "en")
+            self.assertEqual([t[0] for t in tracks], [1])            # the forced track is left out
+            self.assertEqual(sg.embedded_tracks(mkv, "fr"), [])
+            out = os.path.join(d, "out.srt")
+            self.assertTrue(sg.extract_track(mkv, 1, out))
+            self.assertEqual(len(sg.read_subs(out)), 15)
+
+
 class Helpers(unittest.TestCase):
+    def test_lang3(self):
+        self.assertIn("eng", sg.lang3("en"))
+        self.assertIn("ger", sg.lang3("de"))
+        self.assertIn("deu", sg.lang3("de"))
+
+
     def test_lang_of(self):
         self.assertEqual(sg.lang_of("/tv/Show - S01E01.en.srt", "/tv/Show - S01E01.mkv"), "en")
         self.assertEqual(sg.lang_of("/tv/Show - S01E01.en.hi.srt", "/tv/Show - S01E01.mkv"), "en")

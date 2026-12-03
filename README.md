@@ -23,11 +23,13 @@ Bazarr's own sync (ffsubsync) can't fix that. It finds one best offset for the w
 | `ok` | 85% of confident windows are within 0.5 s | Nothing |
 | `fixed-shift` | One constant offset | Moves every cue by that offset |
 | `fixed-align` | The offset changes in steps (cuts, ad breaks) | Splits the subtitle into segments and moves each segment by its own offset, fine-tuned to 10 ms |
-| `replacing` / `replaced` | Drift (wrong frame rate) or a wrong cut that can't be aligned | Blacklists the subtitle in Bazarr, which deletes it and searches for the next one; the new one is checked again when it arrives |
+| `fixed-stretch` | The offset grows steadily: the subtitle was made for a copy that runs at another speed (PAL 25 fps vs film 23.976 fps, or a sped-up TV rerun) | Stretches the timing by the fitted speed ratio, then shifts or aligns it as above |
+| `fixed-embedded` | Nothing above works, but the video has its own text subtitle track in that language | Copies that track (shifted, aligned or stretched if needed) into the subtitle file |
+| `replacing` / `replaced` | A wrong cut or episode that can't be aligned | Blacklists the subtitle in Bazarr, which deletes it and searches for the next one; the new one is checked again when it arrives |
 | `no-better` / `needs-attn` | No replacement found, or 4 tries used up | Puts back the best version it has seen, and lists the file in `needs-attention.txt` |
 | `unsure` | Too little dialogue to judge (music, nature documentaries, wrong language) | Nothing |
 
-Every fix is checked again before it is written: a shift or alignment is kept only if the result counts as `ok`. Originals that subguard changes or removes are kept in `removed/` for 60 days.
+Every fix is checked again before it is written: a shift, alignment or stretch is kept only if the result counts as `ok`. A stretch must also keep most windows confident and needs at most one cut per 6 minutes, so a subtitle for another episode can't be chopped into place (sitcoms with laugh tracks were the risk). Originals that subguard changes or removes are kept in `removed/` for 60 days.
 
 On one library of about 15,000 subtitles (a full sweep plus three weeks of new downloads), 65% were already in sync. subguard fixed 12% in place (5% shifted, 7% aligned per segment) and replaced 2% with a better subtitle from Bazarr. For 7% nothing better was found, and 13% had too little dialogue to judge.
 
@@ -110,7 +112,7 @@ window start   speech lag   confidence
      ...
 ```
 
-A positive lag means the speech comes after the subtitle.
+A positive lag means the speech comes after the subtitle. For a subtitle that is out of sync, the last line says which fix would work, for example `fix: stretch x1.04271 + align` (made for a 25 fps copy, then aligned per segment).
 
 ## Files
 
@@ -149,7 +151,7 @@ Set these in `subguard.conf` or as environment variables (the environment wins).
 
 - Only `.srt` files are checked. Forced subtitles (`.forced.`) are skipped, because they have too few lines to judge.
 - A subtitle that is right but has very little dialogue comes out `unsure`, and subguard leaves it alone.
-- Drift from a frame-rate mismatch (for example 25 vs 23.976 fps) is not stretched back. subguard replaces the subtitle instead.
+- Speed differences up to 8% are stretched back. Only text tracks (SRT, ASS, mov_text, WebVTT) inside the video are used as a fallback; image subtitles (PGS, VobSub) would need OCR.
 - OpenSubtitles.com allows 20 downloads a day on a free account. Replacements count, so a big sweep can hit the limit. Bazarr then pauses that provider for a few hours, and subguard keeps the best version it has.
 
 ## Development
