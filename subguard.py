@@ -474,8 +474,9 @@ def extract_track(video, index, dest):
     return r.returncode == 0 and os.path.exists(dest)
 
 
-def from_embedded(video, lang, audio):
-    """An in-sync copy of an embedded text track in this language: (cues, detail) or (None, "")."""
+def embedded_subs(video, lang):
+    """The video's own text subtitle tracks in this language: [(stream index, cues)]."""
+    out = []
     for index, title in embedded_tracks(video, lang):
         tmp = f"{HOME}/embedded-{os.getpid()}.srt"
         try:
@@ -485,9 +486,20 @@ def from_embedded(video, lang, audio):
         finally:
             if os.path.exists(tmp):
                 os.remove(tmp)
-        if len(subs) < CFG["MIN_CUES"]:
-            continue
-        kind, new, how = repair(audio, subs)
+        if len(subs) >= CFG["MIN_CUES"]:
+            out.append((index, subs))
+    return out
+
+
+def same_timing(subs, track, n):
+    """True when a subtitle is timed like the video's own track (compared cue against cue, no audio)."""
+    return verdict(windows(sub_array(track, n), subs))[0] == "ok"
+
+
+def from_embedded(audio, tracks):
+    """The first embedded track that is (or can be made) in sync with the speech: (cues, detail) or (None, "")."""
+    for index, track in tracks:
+        kind, new, how = repair(audio, track)
         if new is not None:
             return new, f"track {index}" + ("" if kind == "ok" else f", {kind}{(' ' + how) if how else ''}")
     return None, ""
@@ -606,6 +618,15 @@ def process(video, sub, source, c):
     if kind == "unsure":
         return done("unsure", f"{source}: too little matched dialogue to judge")
 
+    # The video's own text track is cut for this very video. A subtitle timed like it is as in sync as it gets,
+    # even when the speech check disagrees (laugh tracks, music and crowd noise fool speech detection).
+    lang = lang_of(sub, video)
+    tracks = embedded_subs(video, lang)
+    for index, track in tracks:
+        if same_timing(subs, track, len(audio)):
+            clear_attention(sub)
+            return done("ok-embedded", f"{source}: same timing as the video's own subtitle track {index}")
+
     keep = f"{KEEP}/{hashlib.md5(sub.encode()).hexdigest()}-{int(time.time())}.srt"
     copy_file(sub, keep)
     if kind == "shift":
@@ -627,9 +648,8 @@ def process(video, sub, source, c):
         return done("fixed-stretch", f"{source}: stretched x{r:.5f}" + {"ok": "", "shift": " and moved",
                                                                          "align": " and aligned per segment"}[how])
 
-    # A text track inside the video is cut for this very video: use it when it is (or can be made) in sync.
-    lang = lang_of(sub, video)
-    new, how = from_embedded(video, lang, audio)
+    # Otherwise use the video's own track when it is (or can be made) in sync with the speech.
+    new, how = from_embedded(audio, tracks)
     if new is not None:
         write_subs(sub, new)
         clear_attention(sub)
@@ -786,10 +806,16 @@ def print_check(video, sub):
         flag = "" if cf >= CONF else "   (low confidence, ignored)"
         print(f"{m:9.1f} min   {lag:+8.2f} s   {cf:8.1f}{flag}")
     if kind in ("shift", "stepped"):
-        fix, _ = fit_offsets(audio, subs)
-        st = None if fix else restretch(audio, subs, w)
-        print("fix: " + (fix or (f"stretch x{st[0]:.5f}" + (f" + {st[1]}" if st[1] != "ok" else "") if st
-                                  else "none (would be replaced)")))
+        tracks = embedded_subs(video, lang_of(sub, video))
+        same = [i for i, tr in tracks if same_timing(subs, tr, len(audio))]
+        if same:
+            print(f"fix: none needed, same timing as the video's own subtitle track {same[0]}")
+            return
+        fix, _, how = repair(audio, subs, w)
+        if fix is None:
+            new, how = from_embedded(audio, tracks)
+            fix = new is not None and "use the video's own subtitle"
+        print("fix: " + (f"{fix} {how}".strip() if fix else "none (would be replaced)"))
 
 
 def main(argv):

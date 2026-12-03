@@ -106,6 +106,13 @@ class Analysis(unittest.TestCase):
         subs = subs_from(other)
         self.assertIsNone(sg.restretch(self.audio, subs, sg.windows(self.audio, subs)))
 
+    def test_same_timing_as_embedded_track(self):
+        track, n = subs_from(self.cues), len(self.audio)
+        self.assertTrue(sg.same_timing(subs_from(self.cues), track, n))
+        self.assertFalse(sg.same_timing(subs_from(self.cues, lambda t: 1.5), track, n))
+        _, other = make_track(seed=7)
+        self.assertFalse(sg.same_timing(subs_from(other), track, n))
+
     def test_chopped_fit_is_not_plausible(self):
         subs = subs_from(self.cues)
         chopped = subs_from(self.cues, lambda t: 2.0 * (int(t // 120) % 2))   # a new offset every 2 minutes
