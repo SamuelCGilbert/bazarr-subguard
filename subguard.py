@@ -1,0 +1,644 @@
+#!/usr/bin/env python3
+"""subguard: check every subtitle Bazarr downloads against the video's audio, and fix or replace it.
+
+Bazarr's score barely weighs which release a subtitle was made for, and its sync applies a single
+offset, so subtitles made for another cut (HDTV/web vs Blu-ray, extended vs theatrical) get through
+out of sync. subguard compares each subtitle with the speech in the audio and keeps it, shifts it,
+re-aligns it per segment, or blacklists it in Bazarr so Bazarr fetches the next candidate.
+
+Usage:
+  subguard.py enqueue <video> <subtitle>   queue a subtitle (called by hook.sh from Bazarr)
+  subguard.py work                         process the queue, then the library sweep if it is on
+  subguard.py check <video> <subtitle>     print the analysis; change nothing
+  subguard.py sweep on|off                 turn the sweep of existing subtitles on or off
+  subguard.py status                       counts by result
+  subguard.py config                       print the settings in use
+  subguard.py version
+
+Settings come from subguard.conf next to this script (or in SUBGUARD_HOME), then from environment
+variables of the same name. See subguard.conf.example.
+"""
+import datetime
+import glob
+import hashlib
+import json
+import logging
+import os
+import re
+import shutil
+import sqlite3
+import sys
+import time
+import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
+
+__version__ = "1.0.0"
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+# Bazarr ships srt and ffsubsync in its own libs folder. Use it when the modules aren't installed.
+for _p in [os.environ.get("BAZARR_LIBS", "")] + ["/app/bin/libs", "/app/bazarr/bin/libs"]:
+    if _p and os.path.isdir(_p) and _p not in sys.path:
+        sys.path.append(_p)
+
+import numpy as np  # noqa: E402
+import srt  # noqa: E402
+
+# srt logs every cue it "legalises"; ffsubsync is chatty too. Keep the worker output readable.
+for _name in ("srt", "ffsubsync"):
+    logging.getLogger(_name).setLevel(logging.ERROR)
+
+DEFAULTS = {
+    "SUBGUARD_HOME": HERE,          # state, queue, log and backups live here
+    "SUBGUARD_SWEEP_ROOTS": "",     # media folders for the library sweep, separated by ":" or ","
+    "BAZARR_URL": "http://localhost:6767",   # include the URL base if you set one, e.g. .../bazarr
+    "BAZARR_API_KEY": "",           # empty: read from <BAZARR_CONFIG_DIR>/config/config.yaml
+    "BAZARR_CONFIG_DIR": "/config",
+    "BAZARR_DB": "",                # empty: <BAZARR_CONFIG_DIR>/db/bazarr.db
+    "FFMPEG_PATH": "",              # folder that holds ffmpeg; empty: found on PATH
+    "TOLERANCE": 0.5,               # seconds: a window counts as in sync within this
+    "GOOD_FRACTION": 0.85,          # share of confident windows that must agree
+    "MAX_TRIES": 4,                 # replacements per video and language before giving up
+    "MIN_CUES": 30,                 # skip subtitles with fewer cues (signs, songs)
+    "SETTLE_SECONDS": 20,           # wait this long after a download before checking it
+    "REPLACE_WAIT": 90,             # seconds to wait for Bazarr to deliver a replacement
+    "KEEP_DAYS": 60,                # keep removed/changed originals this long
+    "VAD_CACHE_DAYS": 3,            # keep the cached speech detection this long
+    "NICE": 15,                     # CPU priority of the worker
+}
+
+SR = 100                            # VAD frames per second
+WIN, STEP, MAXLAG = 300, 150, 90    # seconds: window length, window step, largest offset searched
+CONF = 3.0                          # window confidence needed to count
+MIN_CONF_FRAC = 0.5                 # below this share of confident windows: can't judge
+VIDEO_EXT = (".mkv", ".mp4", ".avi", ".m4v", ".mov", ".ts", ".webm", ".wmv")
+MAX_TEXT_LOG = 10 * 1024 * 1024     # trim the log and worker output beyond this size
+
+CFG = {}
+HOME = QUEUE = VADDIR = KEEP = LOG = ATTN = SWEEP_FLAG = ""
+TOL, GOOD_FRAC, MAX_TRIES = 0.5, 0.85, 4
+
+
+def read_conf(path):
+    out = {}
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            out[k.strip()] = v.strip().strip('"').strip("'")
+    return out
+
+
+def configure(env=None, create=True):
+    """Load settings: defaults, then subguard.conf, then environment variables."""
+    global CFG, HOME, QUEUE, VADDIR, KEEP, LOG, ATTN, SWEEP_FLAG, TOL, GOOD_FRAC, MAX_TRIES
+    env = os.environ if env is None else env
+    cfg = dict(DEFAULTS)
+    home = env.get("SUBGUARD_HOME") or HERE
+    conf = env.get("SUBGUARD_CONFIG") or os.path.join(home, "subguard.conf")
+    if os.path.exists(conf):
+        cfg.update({k: v for k, v in read_conf(conf).items() if k in DEFAULTS})
+    cfg.update({k: env[k] for k in DEFAULTS if env.get(k)})
+    for k, v in DEFAULTS.items():
+        if isinstance(v, (int, float)):
+            cfg[k] = type(v)(cfg[k])
+    cfg["BAZARR_URL"] = cfg["BAZARR_URL"].rstrip("/")
+    cfg["BAZARR_DB"] = cfg["BAZARR_DB"] or os.path.join(cfg["BAZARR_CONFIG_DIR"], "db", "bazarr.db")
+    if not cfg["FFMPEG_PATH"]:
+        cfg["FFMPEG_PATH"] = os.path.dirname(shutil.which("ffmpeg") or "/usr/bin/ffmpeg")
+    CFG = cfg
+    HOME = cfg["SUBGUARD_HOME"]
+    QUEUE, VADDIR, KEEP = f"{HOME}/queue", f"{HOME}/vad", f"{HOME}/removed"
+    LOG, ATTN, SWEEP_FLAG = f"{HOME}/subguard.log", f"{HOME}/needs-attention.txt", f"{HOME}/sweep-enabled"
+    TOL, GOOD_FRAC, MAX_TRIES = cfg["TOLERANCE"], cfg["GOOD_FRACTION"], cfg["MAX_TRIES"]
+    if create:
+        for d in (HOME, QUEUE, VADDIR, KEEP):
+            os.makedirs(d, exist_ok=True)
+    return cfg
+
+
+def sweep_roots():
+    return [p for p in re.split(r"[:,]", CFG.get("SUBGUARD_SWEEP_ROOTS", "")) if p.strip()]
+
+
+def log(result, video, detail=""):
+    line = f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S} {result:12} {video} | {detail}"
+    with open(LOG, "a", encoding="utf-8") as f:
+        f.write(line + "\n")
+    print(line, flush=True)
+
+
+def db():
+    c = sqlite3.connect(f"{HOME}/state.db", timeout=60)
+    c.execute("create table if not exists checked (sub text primary key, mtime real, result text, ts text)")
+    c.execute("create table if not exists attempts (video text, lang text, n int, best_q real, best_path text, "
+              "primary key (video, lang))")
+    return c
+
+
+# ---------------------------------------------------------------- analysis
+def vad(video):
+    """Speech per 10 ms frame of the video's audio (webrtc VAD via ffsubsync), cached on disk."""
+    st = os.stat(video)
+    key = hashlib.md5(f"{video}|{st.st_size}|{int(st.st_mtime)}".encode()).hexdigest()
+    p = f"{VADDIR}/{key}.npy"
+    if os.path.exists(p):
+        os.utime(p)
+        return np.load(p)
+    from ffsubsync.speech_transformers import VideoSpeechTransformer
+    t = VideoSpeechTransformer(vad="webrtc", sample_rate=SR, frame_rate=48000, non_speech_label=0.0,
+                               ffmpeg_path=CFG["FFMPEG_PATH"])
+    t.fit(video)
+    a = np.asarray(t.video_speech_results_, dtype=np.float32)
+    np.save(p, a)
+    return a
+
+
+def read_subs(path):
+    with open(path, "rb") as f:
+        raw = f.read()
+    for enc in ("utf-8-sig", "cp1252", "latin-1"):
+        try:
+            return list(srt.parse(raw.decode(enc), ignore_errors=True))
+        except UnicodeDecodeError:
+            continue
+    return []
+
+
+def write_subs(path, subs):
+    subs = [s for s in subs if s.end.total_seconds() > 0]
+    for s in subs:
+        if s.start.total_seconds() < 0:
+            s.start = datetime.timedelta(0)
+    tmp = path + ".subguard-tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(srt.compose(subs, reindex=True))
+    os.replace(tmp, path)
+
+
+def copy_file(src, dst):
+    with open(src, "rb") as a, open(dst, "wb") as b:
+        b.write(a.read())
+
+
+def sub_array(subs, n, shift=0.0):
+    a = np.zeros(n, dtype=np.float32)
+    for s in subs:
+        b = int((s.start.total_seconds() + shift) * SR)
+        e = int((s.end.total_seconds() + shift) * SR)
+        b, e = max(0, b), min(n, e)
+        if e > b:
+            a[b:e] = 1.0
+    return a
+
+
+def windows(audio, subs):
+    """[(start_min, lag_s, confidence)]; lag = how much later the speech is than the subtitle."""
+    s_all = sub_array(subs, len(audio))
+    win, step, maxlag = WIN * SR, STEP * SR, MAXLAG * SR
+    out = []
+    for st in range(0, max(1, len(audio) - win // 2), step):
+        s = s_all[st:st + win]
+        if s.sum() < 20 * SR:
+            continue
+        lo, hi = max(0, st - maxlag), min(len(audio), st + win + maxlag)
+        a0, s0 = audio[lo:hi] - audio[lo:hi].mean(), s - s.mean()
+        if len(a0) < len(s0):
+            continue
+        nf = 1 << (len(a0) + len(s0) - 1).bit_length()
+        c = np.fft.irfft(np.fft.rfft(a0, nf) * np.conj(np.fft.rfft(s0, nf)), nf)[: len(a0) - len(s0) + 1]
+        k = int(np.argmax(c))
+        conf = float((c[k] - np.median(c)) / (np.std(c) + 1e-9))
+        out.append((round(st / SR / 60, 1), round((lo + k - st) / SR, 2), round(conf, 1)))
+    return out
+
+
+def confident(w):
+    """Confident windows, minus isolated spikes: a window that disagrees with both neighbours while the
+    neighbours agree with each other is noise (music, credits), not a real offset."""
+    c = [x for x in w if x[2] >= CONF]
+    out = []
+    for i, x in enumerate(c):
+        if 0 < i < len(c) - 1:
+            a, b = c[i - 1][1], c[i + 1][1]
+        elif i == 0 and len(c) >= 3:
+            a, b = c[1][1], c[2][1]
+        elif i == len(c) - 1 and len(c) >= 3:
+            a, b = c[-2][1], c[-3][1]
+        else:
+            out.append(x)
+            continue
+        if abs(x[1] - a) > TOL and abs(x[1] - b) > TOL and abs(a - b) <= TOL:
+            continue
+        out.append(x)
+    return out
+
+
+def quality(w):
+    c = confident(w)
+    return 0.0 if not c else sum(1 for x in c if abs(x[1]) <= TOL) / len(c)
+
+
+def verdict(w):
+    """-> (kind, offset). kind: ok | shift | stepped | unsure."""
+    conf = confident(w)
+    if not w or len([x for x in w if x[2] >= CONF]) < MIN_CONF_FRAC * len(w) or len(conf) < 3:
+        return "unsure", 0.0
+    near0 = [x for x in conf if abs(x[1]) <= TOL]
+    if len(near0) >= GOOD_FRAC * len(conf):
+        return "ok", 0.0
+    med = float(np.median([x[1] for x in conf]))
+    agree = [x for x in conf if abs(x[1] - med) <= TOL]
+    if len(agree) >= GOOD_FRAC * len(conf):
+        return "shift", float(np.median([x[1] for x in agree]))
+    return "stepped", 0.0
+
+
+def in_sync(audio, subs):
+    k, _ = verdict(windows(audio, subs))
+    return k == "ok"
+
+
+def piecewise(audio, subs, w):
+    """Give each cue one of the offsets seen in the windows (Viterbi with a switching cost), then fine-tune
+    each segment to 10 ms. Returns the new cue list, or None."""
+    lags = sorted(x[1] for x in confident(w))
+    cl = []
+    for lag in lags:
+        if cl and lag - cl[-1][-1] <= 0.3:
+            cl[-1].append(lag)
+        else:
+            cl.append([lag])
+    offs = [float(np.median(c)) for c in cl if len(c) >= 2]
+    if not offs or not subs:
+        return None
+    N = len(audio)
+    cs = np.concatenate([[0], np.cumsum(audio)])
+
+    def score(s, o):
+        b = max(0, min(N, int(round((s.start.total_seconds() + o) * SR))))
+        e = max(0, min(N, int(round((s.end.total_seconds() + o) * SR))))
+        return 0.0 if e <= b else 2 * (cs[e] - cs[b]) - (e - b)
+
+    K = len(offs)
+    S = np.array([[score(s, o) for o in offs] for s in subs])
+    PEN = 400.0
+    best = S[0].copy()
+    back = np.zeros((len(subs), K), dtype=int)
+    for i in range(1, len(subs)):
+        j = int(np.argmax(best))
+        sw = best[j] - PEN
+        keep = best >= sw
+        back[i] = np.where(keep, np.arange(K), j)
+        best = np.where(keep, best, sw) + S[i]
+    path = [int(np.argmax(best))]
+    for i in range(len(subs) - 1, 0, -1):
+        path.append(int(back[i][path[-1]]))
+    path = path[::-1]
+    segs = []
+    for i, k in enumerate(path):
+        if segs and segs[-1][2] == k:
+            segs[-1][1] = i
+        else:
+            segs.append([i, i, k])
+    out = [srt.Subtitle(s.index, s.start, s.end, s.content) for s in subs]
+    for a, b, k in segs:
+        cands = offs[k] + np.arange(-0.5, 0.501, 0.01)
+        o = float(cands[int(np.argmax([sum(score(subs[i], c) for i in range(a, b + 1)) for c in cands]))])
+        d = datetime.timedelta(seconds=o)
+        for i in range(a, b + 1):
+            out[i].start += d
+            out[i].end += d
+    return out
+
+
+def shifted(subs, sec):
+    d = datetime.timedelta(seconds=sec)
+    return [srt.Subtitle(s.index, s.start + d, s.end + d, s.content) for s in subs]
+
+
+# ---------------------------------------------------------------- Bazarr
+def api_key():
+    if CFG["BAZARR_API_KEY"]:
+        return CFG["BAZARR_API_KEY"]
+    path = os.path.join(CFG["BAZARR_CONFIG_DIR"], "config", "config.yaml")
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    try:
+        import yaml
+        return yaml.safe_load(text)["auth"]["apikey"]
+    except Exception:
+        return re.search(r"^auth:\n(?:  .*\n)*?  apikey: (\S+)", text, re.M).group(1)
+
+
+def api(method, path, data):
+    req = urllib.request.Request(CFG["BAZARR_URL"] + "/api" + path, data=urllib.parse.urlencode(data).encode(),
+                                 method=method, headers={"X-API-KEY": api_key()})
+    with urllib.request.urlopen(req, timeout=900) as r:
+        return r.status
+
+
+def history(sub):
+    """Latest Bazarr download record for this subtitle file: dict, or None."""
+    if not os.path.exists(CFG["BAZARR_DB"]):
+        return None
+    c = sqlite3.connect(f"file:{CFG['BAZARR_DB']}?mode=ro", uri=True, timeout=30)
+    try:
+        r = c.execute("select 'series', sonarrSeriesId, sonarrEpisodeId, provider, subs_id, language "
+                      "from table_history where subtitles_path=? and provider is not null and subs_id is not null "
+                      "order by timestamp desc limit 1", (sub,)).fetchone()
+        if not r:
+            r = c.execute("select 'movie', null, radarrId, provider, subs_id, language from table_history_movie "
+                          "where subtitles_path=? and provider is not null and subs_id is not null "
+                          "order by timestamp desc limit 1", (sub,)).fetchone()
+    finally:
+        c.close()
+    return dict(zip(("kind", "series", "id", "provider", "subs_id", "language"), r)) if r else None
+
+
+def blacklist(h, sub):
+    try:
+        return _blacklist(h, sub)
+    except urllib.error.HTTPError as e:
+        if e.code != 500:
+            raise
+        # Bazarr doesn't have this file in its index (e.g. it was put back by hand): rescan, then retry
+        if h["kind"] == "series":
+            api("PATCH", "/series", {"seriesid": h["series"], "action": "scan-disk"})
+        else:
+            api("PATCH", "/movies", {"radarrid": h["id"], "action": "scan-disk"})
+        time.sleep(10)
+        return _blacklist(h, sub)
+
+
+def _blacklist(h, sub):
+    if h["kind"] == "series":
+        return api("POST", "/episodes/blacklist", {
+            "seriesid": h["series"], "episodeid": h["id"], "provider": h["provider"],
+            "subs_id": h["subs_id"], "language": h["language"], "subtitles_path": sub})
+    return api("POST", "/movies/blacklist", {
+        "radarrid": h["id"], "provider": h["provider"], "subs_id": h["subs_id"],
+        "language": h["language"], "subtitles_path": sub})
+
+
+def lang_of(sub, video):
+    tail = os.path.basename(sub)[len(os.path.splitext(os.path.basename(video))[0]):]
+    return tail.strip(".").split(".")[0] or "?"   # base language: "en" for .en.srt and .en.hi.srt
+
+
+def attention(sub, why):
+    lines = open(ATTN, encoding="utf-8").read().splitlines() if os.path.exists(ATTN) else []
+    lines = [x for x in lines if f"| {sub} |" not in x]
+    lines.append(f"{datetime.date.today()} | {sub} | {why}")
+    with open(ATTN, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+def clear_attention(sub):
+    if os.path.exists(ATTN):
+        lines = [x for x in open(ATTN, encoding="utf-8").read().splitlines() if f"| {sub} |" not in x]
+        with open(ATTN, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + ("\n" if lines else ""))
+
+
+# ---------------------------------------------------------------- processing
+def process(video, sub, source, c):
+    if not (os.path.exists(video) and os.path.exists(sub)):
+        return
+    if not sub.lower().endswith(".srt") or ".forced." in sub.lower():
+        return
+    base = os.path.basename(video)
+    subs = read_subs(sub)
+    if len(subs) < CFG["MIN_CUES"]:
+        log("skip-short", base, f"{len(subs)} cues")
+        return
+    audio = vad(video)
+    w = windows(audio, subs)
+    kind, off = verdict(w)
+    detail = " ".join(f"{m:g}m:{lag:+.1f}" for m, lag, cf in w if cf >= CONF and abs(lag) > TOL)[:200]
+
+    def done(result, msg=""):
+        c.execute("insert or replace into checked values (?,?,?,?)",
+                  (sub, os.stat(sub).st_mtime if os.path.exists(sub) else 0, result,
+                   datetime.datetime.now().isoformat()))
+        c.commit()
+        log(result, base, msg)
+
+    if kind == "ok":
+        clear_attention(sub)
+        return done("ok", source)
+    if kind == "unsure":
+        return done("unsure", f"{source}: too little matched dialogue to judge")
+
+    keep = f"{KEEP}/{hashlib.md5(sub.encode()).hexdigest()}-{int(time.time())}.srt"
+    copy_file(sub, keep)
+    if kind == "shift":
+        new = shifted(subs, off)
+        if in_sync(audio, new):
+            write_subs(sub, new)
+            clear_attention(sub)
+            return done("fixed-shift", f"{source}: moved {off:+.2f}s")
+    al = piecewise(audio, subs, w)
+    if al is not None and in_sync(audio, al):
+        write_subs(sub, al)
+        clear_attention(sub)
+        return done("fixed-align", f"{source}: aligned per segment")
+
+    # Out of sync in a way that can't be repaired: try another subtitle, remembering the best one seen.
+    lang = lang_of(sub, video)
+    q = quality(w)
+    row = c.execute("select n, best_q, best_path from attempts where video=? and lang=?", (video, lang)).fetchone()
+    n, best_q, best_path = row if row else (0, -1.0, None)
+    if q > best_q:
+        best_q, best_path = q, keep
+
+    def restore_best():
+        copy_file(best_path if best_path and os.path.exists(best_path) else keep, sub)
+
+    h = history(sub)
+    if h and n < MAX_TRIES:
+        c.execute("insert or replace into attempts values (?,?,?,?,?)", (video, lang, n + 1, best_q, best_path))
+        c.commit()
+        log("replacing", base, f"{source}: try {n + 1}/{MAX_TRIES}, {h['provider']} sub is off ({detail})")
+        t0 = time.time()
+        try:
+            blacklist(h, sub)
+        except Exception as e:
+            log("error", base, f"blacklist failed: {e}")
+        # Bazarr runs the new search as a background job: wait for a new file to land.
+        stem = glob.escape(os.path.splitext(video)[0])
+        arrived = []
+        for _ in range(max(1, CFG["REPLACE_WAIT"] // 5)):
+            time.sleep(5)
+            arrived = [p for p in glob.glob(f"{stem}.{lang}*.srt") if os.path.getmtime(p) >= t0 - 1]
+            if arrived:
+                break
+        if not arrived:                      # nothing new arrived: put the best one back
+            restore_best()
+            attention(sub, "out of sync, no other subtitle found (best one kept)")
+            return done("no-better", f"no other candidate; kept the best one ({best_q:.0%} in sync)")
+        return done("replaced", "new subtitle queued for checking")
+    if n:
+        restore_best()
+    why = "out of sync and can't be fixed" + (f" after {n} replacements" if n else " (not in Bazarr's history)")
+    attention(sub, f"{why}; best kept is {max(q, best_q):.0%} in sync")
+    return done("needs-attn", f"{source}: {why} ({detail})")
+
+
+def trim(path, limit=MAX_TEXT_LOG):
+    """Keep the newer half of a text log once it passes the limit."""
+    try:
+        if os.path.getsize(path) <= limit:
+            return
+        with open(path, "rb") as f:
+            f.seek(-limit // 2, os.SEEK_END)
+            tail = f.read()
+        tail = tail[tail.find(b"\n") + 1:]
+        with open(path, "r+b") as f:
+            f.write(tail)
+            f.truncate()
+    except OSError:
+        pass
+
+
+def cleanup():
+    now = time.time()
+    for p in glob.glob(f"{VADDIR}/*.npy"):
+        if now - os.path.getmtime(p) > CFG["VAD_CACHE_DAYS"] * 86400:
+            os.remove(p)
+    for p in glob.glob(f"{KEEP}/*.srt"):
+        if now - os.path.getmtime(p) > CFG["KEEP_DAYS"] * 86400:
+            os.remove(p)
+    trim(LOG)
+    trim(f"{HOME}/worker.out")
+
+
+def next_job():
+    jobs = sorted(glob.glob(f"{QUEUE}/*.json"))
+    for j in jobs:
+        if time.time() - os.path.getmtime(j) >= CFG["SETTLE_SECONDS"]:
+            return j
+    return jobs[0] if jobs else None
+
+
+def sweep_items(c):
+    seen = {r[0]: r[1] for r in c.execute("select sub, mtime from checked")}
+    for root in sweep_roots():
+        for dirpath, _, files in os.walk(root):
+            vids = [f for f in files if f.lower().endswith(VIDEO_EXT)]
+            for s in files:
+                if not s.lower().endswith(".srt") or ".forced." in s.lower():
+                    continue
+                p = os.path.join(dirpath, s)
+                if p in seen and abs(seen[p] - os.stat(p).st_mtime) < 1:
+                    continue
+                v = [x for x in vids if s.startswith(os.path.splitext(x)[0] + ".")]
+                if v:
+                    yield os.path.join(dirpath, v[0]), p
+
+
+def work():
+    import fcntl
+    lock = open(f"{HOME}/worker.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return                               # another worker is already running
+    os.nice(CFG["NICE"])
+    c = db()
+    cleanup()
+    sweep = None
+    while True:
+        j = next_job()
+        if j:
+            wait = CFG["SETTLE_SECONDS"] - (time.time() - os.path.getmtime(j))
+            if wait > 0:
+                time.sleep(wait)
+            try:
+                with open(j) as f:
+                    d = json.load(f)
+                os.remove(j)
+                process(d["video"], d["sub"], "download", c)
+            except Exception:
+                log("error", os.path.basename(j), traceback.format_exc().splitlines()[-1])
+                if os.path.exists(j):
+                    os.rename(j, j + ".failed")
+            continue
+        if not os.path.exists(SWEEP_FLAG):
+            return
+        if sweep is None:
+            sweep = sweep_items(c)
+        try:
+            v, s = next(sweep)
+        except StopIteration:
+            log("sweep-done", "-", "whole library checked")
+            os.remove(SWEEP_FLAG)
+            return
+        try:
+            process(v, s, "sweep", c)
+        except Exception:
+            log("error", os.path.basename(v), traceback.format_exc().splitlines()[-1])
+            c.execute("insert or replace into checked values (?,?,?,?)",
+                      (s, os.stat(s).st_mtime if os.path.exists(s) else 0, "error",
+                       datetime.datetime.now().isoformat()))
+            c.commit()
+
+
+def print_check(video, sub):
+    audio = vad(video)
+    subs = read_subs(sub)
+    w = windows(audio, subs)
+    kind, off = verdict(w)
+    print(f"verdict: {kind}" + (f" {off:+.2f}s" if kind == "shift" else "")
+          + f"   ({quality(w):.0%} of confident windows in sync)")
+    print("window start   speech lag   confidence")
+    for m, lag, cf in w:
+        flag = "" if cf >= CONF else "   (low confidence, ignored)"
+        print(f"{m:9.1f} min   {lag:+8.2f} s   {cf:8.1f}{flag}")
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else ""
+    if cmd in ("version", "--version"):
+        print(__version__)
+        return 0
+    if cmd not in ("enqueue", "work", "check", "sweep", "status", "config"):
+        print(__doc__)
+        return 0 if cmd in ("", "help", "-h", "--help") else 2
+    configure()
+    if cmd == "enqueue":
+        video, sub = argv[2], argv[3]
+        name = f"{QUEUE}/{time.time():.3f}-{hashlib.md5(sub.encode()).hexdigest()[:8]}.json"
+        with open(name, "w") as f:
+            json.dump({"video": video, "sub": sub}, f)
+    elif cmd == "work":
+        work()
+    elif cmd == "check":
+        print_check(argv[2], argv[3])
+    elif cmd == "sweep":
+        if len(argv) > 2 and argv[2] == "off":
+            if os.path.exists(SWEEP_FLAG):
+                os.remove(SWEEP_FLAG)
+            print("sweep off")
+        else:
+            if not sweep_roots():
+                print("Set SUBGUARD_SWEEP_ROOTS (in subguard.conf or the environment) first.")
+                return 1
+            open(SWEEP_FLAG, "w").close()
+            print("sweep on: the next 'subguard.py work' checks", ", ".join(sweep_roots()))
+    elif cmd == "status":
+        c = db()
+        for r in c.execute("select result, count(*) from checked group by result order by 2 desc"):
+            print(*r)
+        print("queued:", len(glob.glob(f"{QUEUE}/*.json")), " sweep:", "on" if os.path.exists(SWEEP_FLAG) else "off")
+    elif cmd == "config":
+        for k, v in CFG.items():
+            print(f"{k}={'(set)' if k == 'BAZARR_API_KEY' and v else v}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

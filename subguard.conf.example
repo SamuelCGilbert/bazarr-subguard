@@ -1,0 +1,32 @@
+# subguard settings. Copy to subguard.conf next to subguard.py and edit.
+# Environment variables with the same names override this file.
+# All paths are as Bazarr sees them (inside its container).
+
+# Media folders to sweep for existing subtitles ("subguard.py sweep on"). Separate with ":" or ",".
+SUBGUARD_SWEEP_ROOTS=/tv:/movies
+
+# Bazarr's address from where subguard runs. Add the URL base if you set one (e.g. http://localhost:6767/bazarr).
+#BAZARR_URL=http://localhost:6767
+
+# Empty: read from <BAZARR_CONFIG_DIR>/config/config.yaml.
+#BAZARR_API_KEY=
+
+# Bazarr's config folder (holds config/config.yaml and db/bazarr.db).
+#BAZARR_CONFIG_DIR=/config
+
+# Where state, queue, log and backups live. Default: the folder of subguard.py.
+#SUBGUARD_HOME=/config/subguard
+
+# Folder that holds ffmpeg. Default: found on PATH.
+#FFMPEG_PATH=/usr/bin
+
+# Tuning
+#TOLERANCE=0.5        # seconds: a 5-minute window counts as in sync within this
+#GOOD_FRACTION=0.85   # share of confident windows that must agree
+#MAX_TRIES=4          # replacements per video and language before giving up
+#MIN_CUES=30          # skip subtitles with fewer cues
+#SETTLE_SECONDS=20    # wait after a download before checking it
+#REPLACE_WAIT=90      # seconds to wait for Bazarr to deliver a replacement
+#KEEP_DAYS=60         # keep removed or changed originals this long
+#VAD_CACHE_DAYS=3     # keep cached speech detection this long
+#NICE=15              # CPU priority of the worker

@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+subguard.conf
+state.db
+subguard.log
+worker.out
+worker.lock
+needs-attention.txt
+sweep-enabled
+queue/
+vad/
+removed/
