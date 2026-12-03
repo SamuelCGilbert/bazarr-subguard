@@ -33,7 +33,7 @@ On one library of about 15,000 subtitles (a full sweep plus three weeks of new d
 
 ## Requirements
 
-- Bazarr 1.x with its default SQLite database, on Linux. Tested with Bazarr 1.6 in the [hotio](https://hotio.dev/containers/bazarr/) container. The [linuxserver.io](https://docs.linuxserver.io/images/docker-bazarr/) container has the same libraries.
+- Bazarr 1.x with its default SQLite database, on Linux. Tested with Bazarr 1.6 in the [hotio](https://hotio.dev/containers/bazarr/) and [linuxserver.io](https://docs.linuxserver.io/images/docker-bazarr/) containers.
 - Python 3.8+, numpy, `srt`, `ffsubsync` (with `webrtcvad`) and ffmpeg. Bazarr's Docker images already have all of these, so there is nothing extra to install. subguard finds Bazarr's bundled `libs` folder by itself.
 - With a PostgreSQL database, subguard still checks and fixes subtitles, but it can't look up Bazarr's history, so it can't blacklist and replace them (they go to `needs-attention.txt`).
 
@@ -44,8 +44,8 @@ subguard runs inside Bazarr's container, because Bazarr runs the post-processing
 1. **Copy the files.** On the host:
 
    ```sh
-   git clone https://github.com/SamuelCGilbert/subguard.git
-   ./subguard/install.sh /path/to/bazarr/config
+   git clone https://github.com/SamuelCGilbert/bazarr-subguard.git
+   ./bazarr-subguard/install.sh /path/to/bazarr/config
    ```
 
    This copies `subguard.py`, `hook.sh` and a starter `subguard.conf` to `/path/to/bazarr/config/subguard/` and gives the folder to Bazarr's user. (Or copy the files there yourself.)
