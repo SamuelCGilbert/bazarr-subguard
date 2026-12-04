@@ -75,6 +75,7 @@ CONF = 3.0                          # window confidence needed to count
 MIN_CONF_FRAC = 0.5                 # below this share of confident windows: can't judge
 FPS_RATIOS = (25 / 23.976, 23.976 / 25, 25 / 24, 24 / 25, 24 / 23.976, 23.976 / 24)
 MAX_STRETCH = 0.08                  # largest speed difference a stretch may correct (8%)
+MIN_STRETCH = 0.0003                # smaller "stretches" are no stretch at all: leave those to shift/align
 STRETCH_CONF_FRAC = 0.6             # a stretched fix needs this share of confident windows
 VIDEO_EXT = (".mkv", ".mp4", ".avi", ".m4v", ".mov", ".ts", ".webm", ".wmv")
 MAX_TEXT_LOG = 10 * 1024 * 1024     # trim the log and worker output beyond this size
@@ -378,7 +379,7 @@ def restretch(audio, subs, w):
             s2 = scaled(subs, r)
             kind, new = fit_offsets(audio, s2)
             if new is not None:
-                if plausible(audio, s2, new):
+                if abs(r - 1) >= MIN_STRETCH and plausible(audio, s2, new):
                     found.append((closeness(audio, new), r, kind, new))
                 break
             r2 = drift_ratio(windows(audio, s2))
