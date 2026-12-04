@@ -75,6 +75,7 @@ CONF = 3.0                          # window confidence needed to count
 MIN_CONF_FRAC = 0.5                 # below this share of confident windows: can't judge
 FPS_RATIOS = (25 / 23.976, 23.976 / 25, 25 / 24, 24 / 25, 24 / 23.976, 23.976 / 24)
 MAX_STRETCH = 0.08                  # largest speed difference a stretch may correct (8%)
+EXTRACT_TIMEOUT = 3600              # seconds for copying subtitle tracks out of a (large) video
 MIN_STRETCH = 0.0003                # smaller "stretches" are no stretch at all: leave those to shift/align
 STRETCH_CONF_FRAC = 0.6             # a stretched fix needs this share of confident windows
 VIDEO_EXT = (".mkv", ".mp4", ".avi", ".m4v", ".mov", ".ts", ".webm", ".wmv")
@@ -467,28 +468,40 @@ def embedded_tracks(video, lang):
     return res
 
 
-def extract_track(video, index, dest):
+def extract_tracks(video, indexes, dests):
+    """Copy several subtitle tracks out of the video in one pass (each pass reads the whole file)."""
     import subprocess
     ff = os.path.join(CFG["FFMPEG_PATH"], "ffmpeg")
-    r = subprocess.run([ff if os.path.exists(ff) else "ffmpeg", "-v", "error", "-y", "-i", video, "-map", f"0:{index}",
-                        "-f", "srt", dest], capture_output=True, timeout=900)
-    return r.returncode == 0 and os.path.exists(dest)
+    cmd = [ff if os.path.exists(ff) else "ffmpeg", "-v", "error", "-y", "-i", video]
+    for index, dest in zip(indexes, dests):
+        cmd += ["-map", f"0:{index}", "-f", "srt", dest]
+    r = subprocess.run(cmd, capture_output=True, timeout=EXTRACT_TIMEOUT)
+    return r.returncode == 0
+
+
+def extract_track(video, index, dest):
+    return extract_tracks(video, [index], [dest]) and os.path.exists(dest)
 
 
 def embedded_subs(video, lang):
     """The video's own text subtitle tracks in this language: [(stream index, cues)]."""
+    tracks = embedded_tracks(video, lang)
+    if not tracks:
+        return []
+    tmps = [f"{HOME}/embedded-{os.getpid()}-{i}.srt" for i, _ in tracks]
     out = []
-    for index, title in embedded_tracks(video, lang):
-        tmp = f"{HOME}/embedded-{os.getpid()}.srt"
-        try:
-            if not extract_track(video, index, tmp):
-                continue
-            subs = read_subs(tmp)
-        finally:
+    try:
+        extract_tracks(video, [i for i, _ in tracks], tmps)
+        for (index, _), tmp in zip(tracks, tmps):
+            subs = read_subs(tmp) if os.path.exists(tmp) else []
+            if len(subs) >= CFG["MIN_CUES"]:
+                out.append((index, subs))
+    except Exception:
+        pass                                 # a video that can't be read just has no usable track
+    finally:
+        for tmp in tmps:
             if os.path.exists(tmp):
                 os.remove(tmp)
-        if len(subs) >= CFG["MIN_CUES"]:
-            out.append((index, subs))
     return out
 
 
