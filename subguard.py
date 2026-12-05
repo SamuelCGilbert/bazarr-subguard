@@ -35,7 +35,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # Bazarr ships srt and ffsubsync in its own libs folder. Use it when the modules aren't installed.
