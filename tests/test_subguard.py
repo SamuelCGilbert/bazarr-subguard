@@ -128,6 +128,29 @@ class Analysis(unittest.TestCase):
         w[8] = (20.0, 35.0, 9.0)                            # one window fooled by music
         self.assertEqual(sg.verdict(w), ("ok", 0.0))
 
+    @staticmethod
+    def lags(seq):
+        """Windows every 2.5 min from a list of lags; None is a low-confidence window."""
+        return [(i * 2.5, 0.0 if x is None else x, 1.0 if x is None else 9.0) for i, x in enumerate(seq)]
+
+    def test_scattered_noise_is_ok(self):
+        # a film score fools many windows, each to a different random offset (seen on How to Train Your Dragon)
+        w = self.lags([3.5, None, 0.1, 0.0, None, -0.1, None, 0.2, 0.1, 4.6, None, 0.1, 0.1, -2.3, -0.1,
+                       None, 0.0, -0.1, 3.2, -81.2, -81.2, 84.1, None, -19.7, 0.1, -38.2, 0.0, 0.1, 52.0])
+        self.assertLess(sg.quality(w), sg.GOOD_FRAC)
+        self.assertEqual(sg.verdict(w), ("ok", 0.0))
+
+    def test_held_offset_is_not_noise(self):
+        # mostly in sync, but one stretch holds +3.8 s: a different cut, not noise (Revenge of the Sith)
+        w = self.lags([0.1, 0.0, -0.1, 0.2, 16.3, 0.1, -0.1, 0.0, 0.1, 42.5, 3.8, 3.8, 3.9, 0.0, -0.1, 0.1,
+                       -25.4, 0.0, 0.1, 0.2, 85.5, 0.0])
+        self.assertEqual(sg.verdict(w)[0], "stepped")
+
+    def test_noise_needs_sync_all_through(self):
+        # near zero only in the first half: the second half can't be judged in sync
+        w = self.lags([0.0, 0.1, -0.1, 0.0, 0.2, 0.1, 0.0, -0.1, 30.0, -60.0, 12.0, 77.0, -41.0, 5.0, -88.0, 19.0])
+        self.assertNotEqual(sg.verdict(w)[0], "ok")
+
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "needs ffmpeg")
 class Embedded(unittest.TestCase):

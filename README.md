@@ -21,6 +21,7 @@ Bazarr's own sync (ffsubsync) can't fix that. It finds one best offset for the w
 | Result | Meaning | What subguard does |
 |---|---|---|
 | `ok` | 85% of confident windows are within 0.5 s | Nothing |
+| `ok-noisy` | Fewer than 85% agree, but the windows near zero (within 0.8 s) cover every third of the video and the rest jump to random offsets, never holding one for 3 windows in a row | Nothing: a film score or crowd noise fooled those windows. A wrong cut or drift holds its offset, so it still counts as out of sync |
 | `ok-embedded` | The speech check disagrees, but the subtitle has the same timing as the video's own text subtitle track | Nothing: it is as in sync as the video's own subtitles. Laugh tracks, music and crowd noise (sitcoms, panel and car shows) fool speech detection, so this is checked before any fix |
 | `fixed-shift` | One constant offset | Moves every cue by that offset |
 | `fixed-align` | The offset changes in steps (cuts, ad breaks) | Splits the subtitle into segments and moves each segment by its own offset, fine-tuned to 10 ms |

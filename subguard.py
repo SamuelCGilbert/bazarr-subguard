@@ -35,7 +35,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-__version__ = "1.1.1"
+__version__ = "1.2.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # Bazarr ships srt and ffsubsync in its own libs folder. Use it when the modules aren't installed.
@@ -73,6 +73,10 @@ SR = 100                            # VAD frames per second
 WIN, STEP, MAXLAG = 300, 150, 90    # seconds: window length, window step, largest offset searched
 CONF = 3.0                          # window confidence needed to count
 MIN_CONF_FRAC = 0.5                 # below this share of confident windows: can't judge
+NOISY_NEAR = 0.8                    # seconds: "near zero" for the noisy-but-in-sync check
+NOISY_MIN = 6                       # ... needs this many confident windows near zero,
+NOISY_PER_THIRD = 2                 # ... this many in each third of the video,
+NOISY_RUN = 3                       # ... and no off-zero offset held by this many windows in a row
 FPS_RATIOS = (25 / 23.976, 23.976 / 25, 25 / 24, 24 / 25, 24 / 23.976, 23.976 / 24)
 MAX_STRETCH = 0.08                  # largest speed difference a stretch may correct (8%)
 EXTRACT_TIMEOUT = 3600              # seconds for copying subtitle tracks out of a (large) video
@@ -260,7 +264,31 @@ def verdict(w):
     agree = [x for x in conf if abs(x[1] - med) <= TOL]
     if len(agree) >= GOOD_FRAC * len(conf):
         return "shift", float(np.median([x[1] for x in agree]))
+    if noisy(w):
+        return "ok", 0.0
     return "stepped", 0.0
+
+
+def noisy(w):
+    """In sync, with music or crowd noise scattering the other windows: most confident windows sit near zero,
+    spread over the whole video, and the rest jump around at random. A wrong cut or drift instead holds an
+    off-zero offset for several windows in a row, so any such run means it is not just noise."""
+    c = [x for x in w if x[2] >= CONF]
+    near = [x for x in c if abs(x[1]) <= NOISY_NEAR]
+    if len(near) < NOISY_MIN or len(near) < 0.5 * len(c):
+        return False
+    end = w[-1][0] + WIN / 60
+    thirds = [0, 0, 0]
+    for x in near:
+        thirds[min(2, int(3 * (x[0] + WIN / 120) / end))] += 1
+    if min(thirds) < NOISY_PER_THIRD:
+        return False
+    run = 1
+    for a, b in zip(c, c[1:]):
+        run = run + 1 if abs(a[1]) > NOISY_NEAR and abs(b[1] - a[1]) <= TOL else 1
+        if run >= NOISY_RUN:
+            return False
+    return True
 
 
 def in_sync(audio, subs):
@@ -628,7 +656,7 @@ def process(video, sub, source, c):
 
     if kind == "ok":
         clear_attention(sub)
-        return done("ok", source)
+        return done("ok-noisy" if quality(w) < GOOD_FRAC else "ok", source)
     if kind == "unsure":
         return done("unsure", f"{source}: too little matched dialogue to judge")
 
@@ -814,6 +842,7 @@ def print_check(video, sub):
     w = windows(audio, subs)
     kind, off = verdict(w)
     print(f"verdict: {kind}" + (f" {off:+.2f}s" if kind == "shift" else "")
+          + (" (noise scatters some windows, the rest are in sync)" if kind == "ok" and quality(w) < GOOD_FRAC else "")
           + f"   ({quality(w):.0%} of confident windows in sync)")
     print("window start   speech lag   confidence")
     for m, lag, cf in w:
